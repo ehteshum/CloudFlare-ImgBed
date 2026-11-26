@@ -42,7 +42,18 @@ export class TelegramAPI {
         });
         console.log('Telegram API response:', response.status, response.statusText);
         if (!response.ok) {
-            throw new Error(`Telegram API error: ${response.statusText}`);
+            let errorDetail = response.statusText;
+            let retryAfter = 0;
+            try {
+                const errBody = await response.json();
+                if (errBody?.description) errorDetail = errBody.description;
+                if (errBody?.parameters?.retry_after) retryAfter = errBody.parameters.retry_after;
+            } catch (_) {
+                // Ignore non-JSON error responses
+            }
+            const err = new Error(`Telegram API error (${response.status}): ${errorDetail}`);
+            if (retryAfter) err.retryAfter = retryAfter;
+            throw err;
         }
 
         // 解析响应数据
