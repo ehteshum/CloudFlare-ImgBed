@@ -22,23 +22,24 @@ export async function onRequest(context) {  // Contents of context object
     const url = new URL(request.url);
     context.url = url;
 
-    // 读取各项配置，存入 context
-    const securityConfig = await fetchSecurityConfig(env);
-    const uploadConfig = await fetchUploadConfig(env, context);
+    // 并行读取配置并存入 context
+    const [securityConfig, uploadConfig] = await Promise.all([
+        fetchSecurityConfig(env),
+        fetchUploadConfig(env, context)
+    ]);
 
     context.securityConfig = securityConfig;
     context.uploadConfig = uploadConfig;
 
-    // 鉴权
-    const requiredPermission = 'upload';
-    if (!await userAuthCheck(env, url, request, requiredPermission)) {
+    // 鉴权与 IP 封禁并行检查
+    const uploadIp = getUploadIp(request);
+    const [authorized, isBlockedIp] = await Promise.all([
+        userAuthCheck(env, url, request, 'upload'),
+        isBlockedUploadIp(env, uploadIp)
+    ]);
+    if (!authorized) {
         return UnauthorizedResponse('Unauthorized');
     }
-
-    // 获得上传IP
-    const uploadIp = getUploadIp(request);
-    // 判断上传ip是否被封禁
-    const isBlockedIp = await isBlockedUploadIp(env, uploadIp);
     if (isBlockedIp) {
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
@@ -91,7 +92,7 @@ async function processFileUpload(context, formdata = null) {
 
     // 获取IP地址
     const uploadIp = getUploadIp(request);
-    const ipAddress = await getIPAddress(uploadIp);
+    const ipAddress = await getIPAddress(uploadIp, request);
 
     // 获取上传文件夹路径
     let uploadFolder = url.searchParams.get('uploadFolder') || '';
@@ -527,7 +528,6 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
     try {
         const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type);
         const fileInfo = telegramAPI.getFileInfo(response);
-        const filePath = await telegramAPI.getFilePath(fileInfo.file_id);
         const id = fileInfo.file_id;
         // 更新FileSize
         metadata.FileSize = (fileInfo.file_size / 1024 / 1024).toFixed(2);
@@ -543,11 +543,13 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
             }
         );
 
-
-        // 图像审查（使用代理域名或官方域名）
-        const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
-        const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
-        metadata.Label = await moderateContent(env, moderateUrl);
+        // 仅在启用图像审查时调用 getFilePath 获取文件路径
+        if (context.securityConfig?.upload?.moderate?.enabled) {
+            const filePath = await telegramAPI.getFilePath(id);
+            const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
+            const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
+            metadata.Label = await moderateContent(env, moderateUrl);
+        }
 
         // 更新metadata，写入KV数据库
         try {

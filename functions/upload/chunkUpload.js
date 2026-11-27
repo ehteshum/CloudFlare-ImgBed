@@ -29,7 +29,7 @@ export async function initializeChunkedUpload(context) {
 
         // 获取上传IP
         const uploadIp = getUploadIp(request);
-        const ipAddress = await getIPAddress(uploadIp);
+        const ipAddress = await getIPAddress(uploadIp, request);
 
         // 获取上传渠道
         const uploadChannel = url.searchParams.get('uploadChannel') || 'telegram';
@@ -151,14 +151,8 @@ export async function handleChunkUpload(context) {
             timeoutThreshold: uploadStartTime + 180000 // 与 3 分钟上传超时保持一致
         };
 
-        // 仅记录分块元数据，二进制直接通过内存传给存储端上传，避免无谓消耗 KV/D1 容量与读写延迟
-        await db.put(chunkKey, '', {
-            metadata: initialChunkMetadata,
-            expirationTtl: 3600 // 1小时过期
-        });
-
-        // 同步上传分块到存储端，添加超时保护（失败时抛出异常以便客户端直接重传单个分块）
-        await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
+        // 直接在内存中完成存储端上传并仅写入一次完成/失败状态，将每个分块的 DB 操作从 3 次减为 1 次
+        await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData, initialChunkMetadata);
 
         return createResponse(JSON.stringify({
             success: true,
@@ -208,7 +202,7 @@ export async function handleCleanupRequest(context, uploadId, totalChunks) {
 /* ======= 单个分块上传到不同渠道的存储端 ======= */
 
 // 带超时保护的异步上传分块到存储端
-async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
+async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData, initialMetadata = null) {
     const { env } = context;
     const db = getDatabase(env);
     const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
@@ -221,7 +215,7 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
         });
 
         // 执行实际上传
-        const uploadPromise = uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
+        const uploadPromise = uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData, initialMetadata);
 
         // 竞速执行
         await Promise.race([uploadPromise, timeoutPromise]);
@@ -231,11 +225,11 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
 
         // 超时或失败时，更新状态为超时/失败
         try {
-            const chunkRecord = await db.getWithMetadata(chunkKey);
-            if (chunkRecord && chunkRecord.metadata) {
+            const baseMetadata = initialMetadata || (await db.getWithMetadata(chunkKey))?.metadata;
+            if (baseMetadata) {
                 const isTimeout = error.message === 'Upload timeout';
                 const errorMetadata = {
-                    ...chunkRecord.metadata,
+                    ...baseMetadata,
                     status: isTimeout ? 'timeout' : 'failed',
                     error: error.message,
                     failedTime: Date.now(),
@@ -257,7 +251,7 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
 }
 
 // 异步上传分块到存储端，失败自动重试
-async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
+async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData, initialMetadata = null) {
     const { env } = context;
     const db = getDatabase(env);
 
@@ -269,8 +263,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
         let chunkMetadata;
 
         if (chunkData !== undefined) {
-            const chunkRecord = await db.getWithMetadata(chunkKey);
-            chunkMetadata = (chunkRecord && chunkRecord.metadata) ? chunkRecord.metadata : {};
+            chunkMetadata = initialMetadata || (await db.getWithMetadata(chunkKey))?.metadata || {};
         } else {
             // 从数据库读取分块数据和metadata
             const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
@@ -1009,105 +1002,82 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
 }
 
 
-// 检查分块上传状态
+// 并行检查分块上传状态
 export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
-    const chunkStatuses = [];
     const currentTime = Date.now();
-
     const db = getDatabase(env);
 
-    for (let i = 0; i < totalChunks; i++) {
-        const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-        try {
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (chunkRecord && chunkRecord.metadata) {
-                let status = chunkRecord.metadata.status || 'unknown';
+    return await Promise.all(
+        Array.from({ length: totalChunks }, async (_, i) => {
+            const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
+            try {
+                const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
+                if (chunkRecord && chunkRecord.metadata) {
+                    let status = chunkRecord.metadata.status || 'unknown';
 
-                // 检查上传超时：如果状态是 uploading 但超过了超时阈值，标记为超时
-                if (status === 'uploading' && chunkRecord.metadata.timeoutThreshold && currentTime > chunkRecord.metadata.timeoutThreshold) {
-                    status = 'timeout';
+                    // 检查上传超时：如果状态是 uploading 但超过了超时阈值，标记为超时
+                    if (status === 'uploading' && chunkRecord.metadata.timeoutThreshold && currentTime > chunkRecord.metadata.timeoutThreshold) {
+                        status = 'timeout';
 
-                    // 更新状态为超时
-                    const { usingD1: isD1Status } = checkDatabaseConfig(env);
-                    const timeoutMetadata = {
-                        ...chunkRecord.metadata,
-                        status: 'timeout',
-                        error: 'Upload timeout detected',
-                        timeoutDetectedTime: currentTime
+                        const timeoutMetadata = {
+                            ...chunkRecord.metadata,
+                            status: 'timeout',
+                            error: 'Upload timeout detected',
+                            timeoutDetectedTime: currentTime
+                        };
+
+                        await db.put(chunkKey, '', {
+                            metadata: timeoutMetadata,
+                            expirationTtl: 3600
+                        }).catch(err => console.warn(`Failed to update timeout status for chunk ${i}:`, err));
+                    }
+
+                    const hasData = status !== 'completed' && Boolean(chunkRecord.value && chunkRecord.value.byteLength > 0);
+
+                    return {
+                        index: i,
+                        key: chunkKey,
+                        status: status,
+                        uploadResult: chunkRecord.metadata.uploadResult,
+                        error: chunkRecord.metadata.error,
+                        hasData: hasData,
+                        chunkSize: chunkRecord.metadata.chunkSize,
+                        uploadTime: chunkRecord.metadata.uploadTime,
+                        uploadStartTime: chunkRecord.metadata.uploadStartTime,
+                        timeoutThreshold: chunkRecord.metadata.timeoutThreshold,
+                        uploadChannel: chunkRecord.metadata.uploadChannel,
+                        isTimeout: status === 'timeout'
                     };
-
-                    // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                    await db.put(chunkKey, isD1Status ? '' : chunkRecord.value, {
-                        metadata: timeoutMetadata,
-                        expirationTtl: 3600
-                    }).catch(err => console.warn(`Failed to update timeout status for chunk ${i}:`, err));
                 }
-
-                let hasData = false;
-                if (status === 'completed') {
-                    // 已完成的分块，不存储原始数据
-                    hasData = false;
-                } else if (status === 'uploading' || status === 'failed' || status === 'timeout') {
-                    // 正在上传、失败或超时的分块通过原始数据判断
-                    hasData = (chunkRecord.value && chunkRecord.value.byteLength > 0);
-                } else {
-                    // 其他状态也检查是否有数据
-                    hasData = (chunkRecord.value && chunkRecord.value.byteLength > 0);
-                }
-
-                chunkStatuses.push({
-                    index: i,
-                    key: chunkKey,
-                    status: status,
-                    uploadResult: chunkRecord.metadata.uploadResult,
-                    error: chunkRecord.metadata.error,
-                    hasData: hasData,
-                    chunkSize: chunkRecord.metadata.chunkSize,
-                    uploadTime: chunkRecord.metadata.uploadTime,
-                    uploadStartTime: chunkRecord.metadata.uploadStartTime,
-                    timeoutThreshold: chunkRecord.metadata.timeoutThreshold,
-                    uploadChannel: chunkRecord.metadata.uploadChannel,
-                    isTimeout: status === 'timeout'
-                });
-            } else {
-                chunkStatuses.push({
+                return {
                     index: i,
                     key: chunkKey,
                     status: 'missing',
                     hasData: false
-                });
+                };
+            } catch (error) {
+                return {
+                    index: i,
+                    key: chunkKey,
+                    status: 'error',
+                    error: error.message,
+                    hasData: false
+                };
             }
-        } catch (error) {
-            chunkStatuses.push({
-                index: i,
-                key: chunkKey,
-                status: 'error',
-                error: error.message,
-                hasData: false
-            });
-        }
-    }
-
-    return chunkStatuses;
+        })
+    );
 }
 
 
-// 清理临时分块数据
+// 并行清理临时分块数据
 export async function cleanupChunkData(env, uploadId, totalChunks) {
     try {
         const db = getDatabase(env);
-
-        for (let i = 0; i < totalChunks; i++) {
-            const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-
-            // 删除数据库中的分块记录
-            await db.delete(chunkKey);
-        }
-
-        // 清理multipart info（如果存在）
-        const multipartKey = `multipart_${uploadId}`;
-        await db.delete(multipartKey);
-
+        const deletePromises = Array.from({ length: totalChunks }, (_, i) =>
+            db.delete(`chunk_${uploadId}_${i.toString().padStart(3, '0')}`)
+        );
+        deletePromises.push(db.delete(`multipart_${uploadId}`));
+        await Promise.allSettled(deletePromises);
     } catch (cleanupError) {
         console.warn('Failed to cleanup chunk data:', cleanupError);
     }

@@ -54,16 +54,6 @@ export async function handleChunkMerge(context) {
         const channelName = url.searchParams.get('channelName') || sessionInfo.channelName || '';
         context.specifiedChannelName = channelName;
 
-        // 检查分块上传状态
-        const chunkStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-
-        // 输出初始状态摘要
-        const initialStatusSummary = chunkStatuses.reduce((acc, chunk) => {
-            acc[chunk.status] = (acc[chunk.status] || 0) + 1;
-            return acc;
-        }, {});
-        console.log(`Initial chunk status summary: ${JSON.stringify(initialStatusSummary)}`);
-
         // 开始合并处理
         return await startMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
 
@@ -106,11 +96,11 @@ async function startMerge(context, uploadId, totalChunks, originalFileName, orig
         const result = await handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
 
         if (result.success) {
-            // 清理临时分块数据
-            await cleanupChunkData(env, uploadId, totalChunks);
-
-            // 清理上传会话
-            await cleanupUploadSession(env, uploadId);
+            // 后台清理临时分块与会话记录，不阻塞返回上传结果
+            context.waitUntil(Promise.all([
+                cleanupChunkData(env, uploadId, totalChunks),
+                cleanupUploadSession(env, uploadId)
+            ]));
 
             return createResponse(JSON.stringify(result.result), {
                 status: 200,
@@ -152,7 +142,7 @@ async function handleChannelBasedMerge(context, uploadId, totalChunks, originalF
             FileType: originalFileType,
             FileSize: '0', // 会在最终合并后更新
             UploadIP: uploadIp,
-            UploadAddress: await getIPAddress(uploadIp),
+            UploadAddress: await getIPAddress(uploadIp, request),
             ListType: "None",
             TimeStamp: Date.now(),
             Label: "None",
